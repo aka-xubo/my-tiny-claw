@@ -17,7 +17,11 @@ var PricingModel = map[string]struct {
 	InputPrice  float64
 	OutputPrice float64
 }{
-	"gpt-6.1-sol": {InputPrice: 0.15, OutputPrice: 0.15}, // 这里假定的大模型价格(每百万Token，tk)
+	"gpt-6.1-sol":   {InputPrice: 0.15, OutputPrice: 0.15}, // 这里假定的大模型价格(每百万Token，tk)
+	"gpt-6.2-sol":   {InputPrice: 0.15, OutputPrice: 0.15},
+	"gpt-6.2-astra": {InputPrice: 0.15, OutputPrice: 0.15},
+	"gpt-6.1-terra": {InputPrice: 0.15, OutputPrice: 0.15},
+	"gpt-6-luna":    {InputPrice: 0.15, OutputPrice: 0.15},
 }
 
 // CostTracker 是一个包装了真实 LLMProvider 的装饰器中间件
@@ -77,13 +81,13 @@ func (t *CostTracker) record(respMsg *schema.Message, err error, latency time.Du
 			cost = (float64(promptTokens)*price.InputPrice + float64(completionTokens)*price.OutputPrice) / 1000000.0
 		}
 
-		log.Printf("[Tracker] 📊 API 调用完成 | 耗时: %v | 输入: %d tk | 输出: %d tk | 花费: ¥%.6f\n",
-			latency, promptTokens, completionTokens, cost)
+		log.Printf("[Tracker] 📊 API 调用完成 | 耗时: %v | 输入: %d tk | 缓存命中: %d tk | 输出: %d tk | 花费: ¥%.6f\n",
+			latency, promptTokens, respMsg.Usage.CachedTokens, completionTokens, cost)
 
 		// 将账单累加到当前的 Session 中，供人类后续随时查询
 		if t.session != nil {
-			t.session.RecordUsage(promptTokens, completionTokens, cost)
-			log.Printf("[Tracker] 💰 当前会话 (%s) 累计花费: ¥%.6f\n", t.session.ID, t.session.TotalCostCNY)
+			total := t.session.RecordUsage(promptTokens, completionTokens, cost)
+			log.Printf("[Tracker] 💰 当前会话 (%s) 累计花费: ¥%.6f\n", t.session.ID, total)
 		}
 	} else {
 		log.Printf("[Tracker] ⚠️ API 调用完成，但未返回 Usage 数据 | 耗时: %v\n", latency)

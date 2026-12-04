@@ -64,6 +64,7 @@ func (r *ReminderInjector) CheckAndInject(lastToolCall schema.ToolCall, lastResu
 		return &schema.Message{
 			Role:    schema.RoleUser, // 【核心】必须是 RoleUser，以保证在下一次 API 请求时拥有最高的近因效应权重
 			Content: nudgeMsg,
+			Kind:    schema.MessageKindReminder,
 		}
 	}
 

@@ -30,7 +30,10 @@ func runWithTrackerAndTerminal(t *testing.T, p *fakeStreamProvider, thinking boo
 	sess := cctx.NewSession("s", t.TempDir())
 	sess.Append(schema.Message{Role: schema.RoleUser, Content: "hi"})
 	tracked := observability.NewCostTracker(p, "gpt-6.1-sol", sess)
-	eng := NewAgentEngine(tracked, testRegistry(t), false, thinking)
+	eng, buildErr := NewAgentEngine(tracked, testRegistry(t), false, thinking, 16_000)
+	if buildErr != nil {
+		t.Fatal(buildErr)
+	}
 	eng.Stream = true
 	err := eng.Run(context.Background(), sess, rep)
 	return buf.String(), err

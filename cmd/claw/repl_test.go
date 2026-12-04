@@ -106,7 +106,10 @@ func TestREPLWriteApproveAndCommitWithSeatbelt(t *testing.T) {
 	reg.Register(tools.NewWriteFileToolWithSandbox(ws, session))
 	reg.Register(tools.NewManagedBashToolWithSandbox(ws, manager, session))
 	provider := &scriptedProvider{gitDir: filepath.Join(ws, ".git"), approvedRequest: make(chan struct{})}
-	eng := engine.NewAgentEngine(provider, reg, false, false)
+	eng, buildErr := engine.NewAgentEngine(provider, reg, false, false, 16_000)
+	if buildErr != nil {
+		t.Fatal(buildErr)
+	}
 	sess := cctx.NewSession("acceptance", ws)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
@@ -216,7 +219,10 @@ func TestREPLCtrlCCancelsOnlyCurrentTurn(t *testing.T) {
 	manager := tools.NewTaskManager()
 	defer manager.Shutdown()
 	p := &cancelProvider{started: make(chan struct{}), afterCancel: make(chan struct{})}
-	eng := engine.NewAgentEngine(p, tools.NewRegistry(), false, false)
+	eng, buildErr := engine.NewAgentEngine(p, tools.NewRegistry(), false, false, 16_000)
+	if buildErr != nil {
+		t.Fatal(buildErr)
+	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
 	done := make(chan error, 1)
@@ -277,5 +283,90 @@ func waitForPrompt(t *testing.T, terminal *sandbox.TerminalApprover, ctx context
 		default:
 			time.Sleep(time.Millisecond)
 		}
+	}
+}
+
+func TestModelWindow(t *testing.T) {
+	for _, tc := range []struct {
+		name       string
+		flag, want int
+	}{
+		{"", 0, 1_050_000}, {"gpt-6.2-sol", 128000, 128000}, {"custom", 200, 200}, {"custom", 0, 0},
+	} {
+		model, window, err := resolveModel(tc.name, tc.flag)
+		if window != tc.want || (err != nil) != (tc.want == 0) || (tc.name == "" && model != "gpt-6.1-sol") {
+			t.Fatal(model, window, err)
+		}
+	}
+}
+
+type manualSummaryProvider struct {
+	fail  bool
+	calls int
+}
+
+func (p *manualSummaryProvider) Generate(_ context.Context, msgs []schema.Message, _ []schema.ToolDefinition) (*schema.Message, error) {
+	p.calls++
+	if len(msgs) != 4 || msgs[3].Content != cctx.CompactPrompt {
+		return nil, fmt.Errorf("错误的摘要输入")
+	}
+	if p.fail {
+		return nil, fmt.Errorf("模拟摘要失败")
+	}
+	return &schema.Message{Content: "本轮交接"}, nil
+}
+
+func TestREPLCompact(t *testing.T) {
+	for _, fail := range []bool{false, true} {
+		t.Run(fmt.Sprint(fail), func(t *testing.T) {
+			ws := t.TempDir()
+			profiles, err := sandbox.BuiltinProfiles(ws)
+			if err != nil {
+				t.Fatal(err)
+			}
+			terminal := sandbox.NewTerminalApprover(strings.NewReader("/compact\n"), io.Discard)
+			defer terminal.Close()
+			perms, err := sandbox.NewSession(profiles[":workspace"], sandbox.ApprovalOnRequest, terminal, []string{ws})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer perms.Close()
+			s := cctx.NewSession("compact", ws)
+			s.Append(schema.Message{Role: schema.RoleUser, Content: "原问题"}, schema.Message{Role: schema.RoleAssistant, Content: "旧回答"})
+			p := &manualSummaryProvider{fail: fail}
+			eng, err := engine.NewAgentEngine(p, tools.NewRegistry(), false, false, 16000)
+			if err != nil {
+				t.Fatal(err)
+			}
+			output, err := os.CreateTemp(ws, "terminal")
+			if err != nil {
+				t.Fatal(err)
+			}
+			prev := os.Stdout
+			os.Stdout = output
+			defer func() { os.Stdout = prev; output.Close() }()
+			if err := runREPL(context.Background(), terminal, eng, engine.NewTerminalReporter(), s, perms, profiles, nil); err != nil {
+				t.Fatal(err)
+			}
+			data, err := os.ReadFile(output.Name())
+			if err != nil {
+				t.Fatal(err)
+			}
+			hist := s.Snapshot()
+			wantCalls := 1
+			if fail {
+				wantCalls = 2
+			}
+			if p.calls != wantCalls || len(hist) != 2 || hist[0].Content != "原问题" {
+				t.Fatal(p.calls, hist)
+			}
+			if fail {
+				if hist[1].Content != "旧回答" || !strings.Contains(string(data), "模拟摘要失败") {
+					t.Fatal(hist, string(data))
+				}
+			} else if hist[1].Kind != schema.MessageKindCompactionSummary || !strings.Contains(string(data), " → ") {
+				t.Fatal(hist, string(data))
+			}
+		})
 	}
 }

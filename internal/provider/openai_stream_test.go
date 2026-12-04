@@ -39,7 +39,7 @@ const (
 	evCreated   = `{"type":"response.created","sequence_number":0,"response":{"id":"resp-1","object":"response","created_at":1,"status":"in_progress","model":"m","output":[]}}`
 	evDeltaA    = `{"type":"response.output_text.delta","sequence_number":1,"item_id":"msg-1","output_index":0,"content_index":0,"delta":"你好","logprobs":[]}`
 	evDeltaB    = `{"type":"response.output_text.delta","sequence_number":2,"item_id":"msg-1","output_index":0,"content_index":0,"delta":"，世界","logprobs":[]}`
-	evCompleted = `{"type":"response.completed","sequence_number":3,"response":{"id":"resp-1","object":"response","created_at":1,"status":"completed","model":"m","output":[{"id":"msg-1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"你好，世界","annotations":[]}]},{"id":"fc-1","type":"function_call","status":"completed","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"北京\"}"}],"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18,"input_tokens_details":{"cached_tokens":0},"output_tokens_details":{"reasoning_tokens":0}}}}`
+	evCompleted = `{"type":"response.completed","sequence_number":3,"response":{"id":"resp-1","object":"response","created_at":1,"status":"completed","model":"m","output":[{"id":"msg-1","type":"message","role":"assistant","status":"completed","content":[{"type":"output_text","text":"你好，世界","annotations":[]}]},{"id":"fc-1","type":"function_call","status":"completed","call_id":"call_1","name":"get_weather","arguments":"{\"city\":\"北京\"}"}],"usage":{"input_tokens":11,"output_tokens":7,"total_tokens":18,"input_tokens_details":{"cached_tokens":4},"output_tokens_details":{"reasoning_tokens":0}}}}`
 )
 
 func newStreamTestProvider(t *testing.T, fn roundTripFunc) *OpenAIProvider {
@@ -77,7 +77,7 @@ func TestGenerateStreamEmitsDeltasAndAggregatesCompletedResponse(t *testing.T) {
 	if len(got.ToolCalls) != 1 || got.ToolCalls[0].ID != "call_1" || string(got.ToolCalls[0].Arguments) != `{"city":"北京"}` {
 		t.Fatalf("ToolCalls = %+v", got.ToolCalls)
 	}
-	if got.Usage == nil || got.Usage.PromptTokens != 11 || got.Usage.CompletionTokens != 7 {
+	if got.Usage == nil || got.Usage.CachedTokens != 4 || got.Usage.PromptTokens != 11 || got.Usage.CompletionTokens != 7 {
 		t.Fatalf("Usage = %+v", got.Usage)
 	}
 }
@@ -159,5 +159,33 @@ func TestGenerateStreamDoesNotFallBackWhenContextCanceled(t *testing.T) {
 	}
 	if n := atomic.LoadInt32(&calls); n != 1 {
 		t.Fatalf("ctx 取消后不应退回，请求次数 = %d", n)
+	}
+}
+
+func TestContextWindowErrorPaths(t *testing.T) {
+	for _, mode := range []string{"http", "stream-http", "response.failed", "error"} {
+		t.Run(mode, func(t *testing.T) {
+			calls := 0
+			p := newStreamTestProvider(t, func(r *http.Request) (*http.Response, error) {
+				calls++
+				switch mode {
+				case "response.failed":
+					return sseResponse(r, `{"type":"response.failed","response":{"error":{"code":"context_length_exceeded","message":"full"}}}`), nil
+				case "error":
+					return sseResponse(r, `{"type":"error","code":"context_length_exceeded","message":"full"}`), nil
+				default:
+					return &http.Response{StatusCode: 400, Header: http.Header{"Content-Type": []string{"application/json"}}, Body: io.NopCloser(strings.NewReader(`{"error":{"code":"context_length_exceeded","message":"full"}}`)), Request: r}, nil
+				}
+			})
+			var err error
+			if mode == "http" {
+				_, err = p.Generate(context.Background(), nil, nil)
+			} else {
+				_, err = p.GenerateStream(context.Background(), nil, nil, nil)
+			}
+			if !errors.Is(err, ErrContextWindowExceeded) || calls != 1 {
+				t.Fatalf("calls=%d err=%v", calls, err)
+			}
+		})
 	}
 }

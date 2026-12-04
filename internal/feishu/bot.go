@@ -7,6 +7,7 @@ import (
 	"log"
 	"os"
 	"strings"
+	"sync/atomic"
 
 	cctx "github.com/aka-xubo/my-tiny-claw/internal/context"
 	"github.com/aka-xubo/my-tiny-claw/internal/engine"
@@ -24,7 +25,7 @@ type FeishuBot struct {
 	engine    *engine.AgentEngine
 	sess      *cctx.Session
 	workDir   string
-	r         *FeishuReporter
+	r         atomic.Pointer[FeishuReporter]
 }
 
 func NewFeishuBot(eng *engine.AgentEngine, sess *cctx.Session) *FeishuBot {
@@ -58,28 +59,7 @@ func (b *FeishuBot) GetEventDispatcher() *dispatcher.EventDispatcher {
 			contentStr = strings.TrimSuffix(contentStr, `"}`)
 
 			chatId := *event.Event.Message.ChatId
-			log.Printf("[Feishu] 收到会话 %s 消息: %s\n", chatId, contentStr)
-
-			// 【新增】：拦截人工审批的特殊口令
-			if strings.HasPrefix(contentStr, "approve ") {
-				taskID := strings.TrimPrefix(contentStr, "approve ")
-				taskID = strings.TrimSpace(taskID)
-				// 唤醒挂起的引擎协程！
-				GlobalApprovalMgr.ResolveApproval(taskID, true, "人类管理员已批准操作")
-				log.Printf("[Feishu] 会话 %s: ✅ 已为您批准任务 %s", chatId, taskID)
-				return nil
-			}
-			if strings.HasPrefix(contentStr, "reject ") {
-				taskID := strings.TrimPrefix(contentStr, "reject ")
-				taskID = strings.TrimSpace(taskID)
-				// 唤醒挂起的引擎协程，并反馈拒绝理由！
-				GlobalApprovalMgr.ResolveApproval(taskID, false, "人类管理员认为该操作存在极高风险，已无情拒绝")
-				log.Printf("[Feishu] 会话 %s: 🚫 已拒绝任务 %s", chatId, taskID)
-				return nil
-			}
-
-			// 如果不是审批命令，则是正常对话，启动一个新的 Agent 任务去处理
-			go b.handleAgentRun(chatId, contentStr)
+			b.handleMessage(chatId, contentStr)
 
 			return nil
 		}).
@@ -91,8 +71,34 @@ func (b *FeishuBot) GetEventDispatcher() *dispatcher.EventDispatcher {
 	return handler
 }
 
+func (b *FeishuBot) handleMessage(chatId, contentStr string) {
+	log.Printf("[Feishu] 收到会话 %s 消息: %s\n", chatId, contentStr)
+
+	// 【新增】：拦截人工审批的特殊口令
+	if strings.HasPrefix(contentStr, "approve ") {
+		taskID := strings.TrimPrefix(contentStr, "approve ")
+		taskID = strings.TrimSpace(taskID)
+		// 唤醒挂起的引擎协程！
+		GlobalApprovalMgr.ResolveApproval(taskID, true, "人类管理员已批准操作")
+		log.Printf("[Feishu] 会话 %s: ✅ 已为您批准任务 %s", chatId, taskID)
+		return
+	}
+	if strings.HasPrefix(contentStr, "reject ") {
+		taskID := strings.TrimPrefix(contentStr, "reject ")
+		taskID = strings.TrimSpace(taskID)
+		// 唤醒挂起的引擎协程，并反馈拒绝理由！
+		GlobalApprovalMgr.ResolveApproval(taskID, false, "人类管理员认为该操作存在极高风险，已无情拒绝")
+		log.Printf("[Feishu] 会话 %s: 🚫 已拒绝任务 %s", chatId, taskID)
+		return
+	}
+
+	// 如果不是审批命令，则是正常对话，启动一个新的 Agent 任务去处理
+	go b.handleAgentRun(chatId, contentStr)
+
+}
+
 func (b *FeishuBot) Reporter() *FeishuReporter {
-	return b.r
+	return b.r.Load()
 }
 
 func (b *FeishuBot) handleAgentRun(chatId string, prompt string) {
@@ -100,12 +106,18 @@ func (b *FeishuBot) handleAgentRun(chatId string, prompt string) {
 		client: b.client,
 		chatId: chatId,
 	}
-	b.r = reporter
+
 	// 每个飞书 chat 使用独立 Session，使 managed bash 的 owner 和历史互不串线。
 	sessionID := "feishu:" + chatId
 	sess := cctx.GlobalSessionMgr.GetOrCreate(sessionID, b.workDir)
+	if !sess.TryLockRun() {
+		reporter.sendMsg("上一个任务还在执行，本条消息已排队")
+		sess.LockRun()
+	}
+	defer sess.UnlockRun()
+	b.r.Store(reporter)
 	sess.Append(schema.Message{Role: schema.RoleUser, Content: prompt})
-	err := b.engine.Run(context.Background(), sess, reporter)
+	err := b.engine.RunLocked(context.Background(), sess, reporter)
 	if err != nil {
 		reporter.sendMsg(fmt.Sprintf("❌ Agent 运行崩溃: %v", err))
 	}
@@ -157,3 +169,11 @@ func (r *FeishuReporter) OnMessage(ctx context.Context, content string) {
 }
 
 var _ engine.Reporter = (*FeishuReporter)(nil)
+
+func (r *FeishuReporter) OnCompaction(ctx context.Context, before, after int, err error) {
+	r.OnCompactionFrom(ctx, "Agent", before, after, err)
+}
+
+func (r *FeishuReporter) OnCompactionFrom(ctx context.Context, source string, before, after int, err error) {
+	r.sendMsg(engine.CompactionStatusFor(source, before, after, err))
+}

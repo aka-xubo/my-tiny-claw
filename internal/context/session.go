@@ -2,20 +2,22 @@
 package context
 
 import (
+	"slices"
 	"sync"
 	"time"
 
 	"github.com/aka-xubo/my-tiny-claw/internal/schema"
 )
 
-// Session 代表了一次持续的人机交互过程。它负责维护该会话的完整历史。
+// Session 代表了一次持续的人机交互过程。它负责维护该会话的当前工作历史。
 type Session struct {
 	ID        string
 	WorkDir   string // 该会话绑定的物理工作区
 	CreatedAt time.Time
 	UpdatedAt time.Time
 
-	// 存放此 Session 中所有的用户输入、大模型回复和工具调用结果
+	runMu sync.Mutex
+	// 摘要成功后替换为保留的用户消息和摘要。
 	history []schema.Message
 	mu      sync.RWMutex // 读写锁，防止并发读写历史时发生 Data Race
 
@@ -47,46 +49,49 @@ func (s *Session) Append(msgs ...schema.Message) {
 	// s.SaveToDisk()
 }
 
-// GetWorkingMemory 是驾驭工程的核心！
-// 它不返回全量历史，而是从后往前截取最近的 N 条消息，形成 Agent 的“短期工作记忆”。
-func (s *Session) GetWorkingMemory(limit int) []schema.Message {
+// Snapshot 返回独立的工作历史，Provider 和压缩器只操作快照。
+func (s *Session) Snapshot() []schema.Message {
 	s.mu.RLock()
 	defer s.mu.RUnlock()
-
-	total := len(s.history)
-	if total <= limit || limit <= 0 {
-		// 如果历史总量小于限制，或者不设限，全量返回 (需要深拷贝以防外部修改)
-		res := make([]schema.Message, total)
-		copy(res, s.history)
-		return res
-	}
-
-	// 截取最近的 limit 条消息
-	res := make([]schema.Message, limit)
-	copy(res, s.history[total-limit:])
-
-	// 【驾驭防线】：大模型 API 强制要求历史消息的连续性！
-	// 如果截断的第一条消息恰好是一个 ToolResult (RoleUser 且含有 ToolCallID)，
-	// 但发出这个请求的 ToolCall 被截断抛弃了，大模型 API 会直接报 400 Bad Request。
-	// 因此，如果切片首条属于“孤儿”工具响应 必须将其强行舍弃，顺延到下一条正常的 User/Assistant 消息。
-	for len(res) > 0 {
-		if res[0].Role == schema.RoleUser && res[0].ToolCallID != "" {
-			res = res[1:]
-		} else {
-			break
+	msgs := slices.Clone(s.history)
+	for i, m := range msgs {
+		if m.Usage != nil {
+			usage := *m.Usage
+			msgs[i].Usage = &usage
+		}
+		msgs[i].ToolCalls = slices.Clone(m.ToolCalls)
+		for j, c := range m.ToolCalls {
+			msgs[i].ToolCalls[j].Arguments = slices.Clone(c.Arguments)
 		}
 	}
-
-	return res
+	return msgs
 }
 
 // RecordUsage 是一个给外部 Tracker 调用的辅助方法，用于累加账单
-func (s *Session) RecordUsage(prompt int, completion int, cost float64) {
+func (s *Session) RecordUsage(prompt int, completion int, cost float64) float64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	s.TotalPromptTokens += prompt
 	s.TotalCompletionTokens += completion
 	s.TotalCostCNY += cost
+	return s.TotalCostCNY
+}
+
+func (s *Session) LockRun()         { s.runMu.Lock() }
+func (s *Session) TryLockRun() bool { return s.runMu.TryLock() }
+func (s *Session) UnlockRun()       { s.runMu.Unlock() }
+
+func (s *Session) ReplaceHistory(expectLen int, replacement []schema.Message) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.history = append(append([]schema.Message(nil), replacement...), s.history[expectLen:]...)
+	s.UpdatedAt = time.Now()
+}
+
+func (s *Session) ContextTokens(system schema.Message, tools []schema.ToolDefinition) int {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return EstimateTokens(system) + EstimateTools(tools) + estimateHistory(s.history)
 }
 
 // ==========================================

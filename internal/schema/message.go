@@ -12,11 +12,16 @@ const (
 
 // Usage 记录单次大模型 API 调用的 Token 消耗
 type Usage struct {
+	CachedTokens     int `json:"cached_tokens,omitempty"`
 	PromptTokens     int `json:"prompt_tokens"`     // 输入的 Token 数量
 	CompletionTokens int `json:"completion_tokens"` // 产生的 Token 数量
 }
 
-const MessageKindSkillBody = "skill_body"
+const (
+	MessageKindSkillBody         = "skill_body"
+	MessageKindReminder          = "reminder"
+	MessageKindCompactionSummary = "compaction_summary"
+)
 
 // Message 代表上下文中传递的单条消息
 type Message struct {

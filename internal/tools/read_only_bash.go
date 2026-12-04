@@ -46,6 +46,7 @@ func runSyncCommand(ctx context.Context, cmd *exec.Cmd, profileName string) (str
 	signalProcessGroup(cmd, true)
 	text, _, truncated := output.tail(8000)
 	if truncated {
+		text = strings.ToValidUTF8(text, "")
 		text += "\n[终端输出过长，已保留最后 8000 字节]"
 	}
 	if ctx.Err() == context.DeadlineExceeded {

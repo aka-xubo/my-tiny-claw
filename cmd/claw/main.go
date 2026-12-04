@@ -36,6 +36,29 @@ func main() {
 	}
 }
 
+// 模型资料页的 Context window，以 token 为单位。网关可通过 flag 覆盖。
+var modelContextWindows = map[string]int{
+	provider.DefaultModel: 1_050_000,
+	"gpt-6.2-astra":       1_050_000,
+	"gpt-6.2-sol":         1_050_000,
+	"gpt-6.1-terra":       1_050_000,
+	"gpt-6-luna":          1_050_000,
+}
+
+func resolveModel(name string, override int) (string, int, error) {
+	name = strings.TrimSpace(name)
+	if name == "" {
+		name = provider.DefaultModel
+	}
+	if override > 0 {
+		return name, override, nil
+	}
+	if window := modelContextWindows[name]; window > 0 {
+		return name, window, nil
+	}
+	return "", 0, fmt.Errorf("未知模型 %q 的上下文窗口，请用 -context-window 指定 token 数", name)
+}
+
 func runCLI() error {
 	if len(os.Args) > 1 && os.Args[1] == "__fs-helper" {
 		return fshelper.Serve(os.Stdin, os.Stdout)
@@ -45,12 +68,17 @@ func runCLI() error {
 	}
 	promptPtr := flag.String("prompt", "", "要交给 Agent 执行的任务描述")
 	workDirPtr := flag.String("dir", ".", "Agent 运行的工作区目录路径 (默认为当前目录)")
-	sessionPtr := flag.String("session", "cli_default_session", "指定会话 ID，支持断点续传")
+	sessionPtr := flag.String("session", "cli_default_session", "指定进程内会话 ID")
 	permissionsPtr := flag.String("permissions", "", "默认权限档（默认读取配置，未配置时为 :workspace）")
 	approvalPtr := flag.String("approval", "", "审批策略：untrusted、on-request、never（默认读取配置）")
 	thinkingPtr := flag.Bool("thinking", false, "开启慢思考 (Thinking) 阶段，流式模式下会实时展示思考内容")
 	streamPtr := flag.Bool("stream", true, "实时流式输出模型回复（-stream=false 关闭）")
+	windowOverride := flag.Int("context-window", 0, "覆盖模型上下文窗口（token）")
 	flag.Parse()
+	modelName, window, err := resolveModel(os.Getenv("CODEX_MODEL"), *windowOverride)
+	if err != nil {
+		return err
+	}
 	// 解析工作区绝对路径
 	workDir, err := filepath.Abs(*workDirPtr)
 	if err != nil {
@@ -133,11 +161,9 @@ func runCLI() error {
 	defer taskManager.Shutdown()
 
 	// 2. 初始化核心基础服务
-	var realProvider provider.LLMProvider
-	modelName := "gpt-6.1-sol"
-	realProvider = provider.NewOpenAIProvider(os.Getenv("CODEX_MODEL"))
+	realProvider := provider.NewOpenAIProvider(modelName)
 	skillLoader := cctx.NewSkillLoader(workDir)
-	// 获取持久化Session
+	// 获取进程内会话
 	sess := cctx.GlobalSessionMgr.GetOrCreate(*sessionPtr, workDir)
 	//【监控装配】：用 Cost Tracker 将真实大脑包裹起来
 	trackedProvider := observability.NewCostTracker(realProvider, modelName, sess)
@@ -169,7 +195,10 @@ func runCLI() error {
 	// 文件和 bash 权限由 sandbox.Session 统一审批与执行。
 	// 4. 初始化核心引擎 (组装器内部会自动加载 Composer, Compactor, Recovery, Reminders)
 	// PlanMode 默认开启；Thinking 由 -thinking 控制
-	eng := engine.NewAgentEngine(trackedProvider, registry, true, *thinkingPtr)
+	eng, err := engine.NewAgentEngine(trackedProvider, registry, true, *thinkingPtr, window)
+	if err != nil {
+		return err
+	}
 	eng.Stream = *streamPtr
 	eng.SandboxDescription = sandboxSession.Description()
 	// 【追踪装配】：初始化链路追踪 Root Span
@@ -215,7 +244,7 @@ func runREPL(runCtx context.Context, terminalApprover *sandbox.TerminalApprover,
 	signals := make(chan os.Signal, 2)
 	signal.Notify(signals, os.Interrupt, syscall.SIGTERM)
 	defer signal.Stop(signals)
-	fmt.Println("进入交互模式。输入 /permissions、/approval 或 /exit。")
+	fmt.Println("进入交互模式。输入 /permissions、/approval、/compact 或 /exit。")
 	for {
 		fmt.Print("claw> ")
 		promptCtx, cancelPrompt := context.WithCancel(runCtx)
@@ -308,14 +337,21 @@ func runREPL(runCtx context.Context, terminalApprover *sandbox.TerminalApprover,
 			}
 			continue
 		}
-		sess.Append(schema.Message{Role: schema.RoleUser, Content: line})
+
 		eng.SandboxDescription = sandboxSession.Description()
 		ctx, span := observability.StartSpan(runCtx, "CLI.REPLTurn")
 		span.AddAttribute("Prompt", line)
 		terminalApprover.BeginTurn()
 		turnCtx, cancelTurn := context.WithCancel(ctx)
 		done := make(chan error, 1)
-		go func() { done <- eng.Run(turnCtx, sess, reporter) }()
+		go func() {
+			if line == "/compact" {
+				done <- eng.Compact(turnCtx, sess, reporter)
+				return
+			}
+			sess.Append(schema.Message{Role: schema.RoleUser, Content: line})
+			done <- eng.Run(turnCtx, sess, reporter)
+		}()
 		var turnErr error
 		select {
 		case turnErr = <-done:
@@ -343,11 +379,15 @@ func runREPL(runCtx context.Context, terminalApprover *sandbox.TerminalApprover,
 		}
 		cancelTurn()
 		terminalApprover.EndTurn()
-		if turnCtx.Err() != nil && turnErr != nil {
+		_, reportsCompaction := reporter.(engine.CompactionReporter)
+		if turnErr != nil && !(line == "/compact" && reportsCompaction) {
 			fmt.Println("本轮已取消或执行失败：", turnErr)
 		}
 
 		span.EndSpan()
+		if line == "/compact" {
+			_ = observability.ExportTraceToFile(span, sess.WorkDir, "compact_"+sess.ID)
+		}
 	}
 }
 
@@ -456,12 +496,15 @@ func testcost(provider provider.LLMProvider, workDir string) {
 	registry.Register(tools.NewBashTool(workDir))
 	registry.Register(tools.NewReadSkillTool(cctx.NewSkillLoader(workDir)))
 	// 3. 将被包裹的 Provider 注入给 Engine (Engine 毫不知情)
-	eng := engine.NewAgentEngine(trackedProvider, registry, false, false)
+	eng, err := engine.NewAgentEngine(trackedProvider, registry, false, false, 16_000)
+	if err != nil {
+		log.Fatal(err)
+	}
 	reporter := engine.NewTerminalReporter()
 	prompt := `请用 bash 帮我用 date 命令查一下现在的时间。`
 	log.Println("\n>>> 🚀 启动带仪表盘的可观测性测试...")
 	sess.Append(schema.Message{Role: schema.RoleUser, Content: prompt})
-	err := eng.Run(context.Background(), sess, reporter)
+	err = eng.Run(context.Background(), sess, reporter)
 	if err != nil {
 		log.Fatalf("引擎运行崩溃: %v", err)
 	}
