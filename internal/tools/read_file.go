@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 
+	cctx "github.com/aka-xubo/my-tiny-claw/internal/context"
 	"github.com/aka-xubo/my-tiny-claw/internal/fshelper"
 	"github.com/aka-xubo/my-tiny-claw/internal/sandbox"
 	"github.com/aka-xubo/my-tiny-claw/internal/schema"
@@ -86,11 +87,5 @@ func (t *ReadFileTool) Execute(ctx context.Context, args json.RawMessage) (strin
 	if err != nil {
 		return "", err
 	}
-	content := response.Content
-	const maxLen = 8000
-	if len(content) > maxLen {
-		return fmt.Sprintf("%s\n\n...[由于内容过长，已被系统截断至前 %d 字节]...", content[:maxLen], maxLen), nil
-	}
-	return content, nil
-
+	return cctx.TruncateHead(response.Content, 8000), nil
 }

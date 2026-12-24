@@ -21,6 +21,9 @@ type OpenAIProvider struct {
 	model  string
 }
 
+var ErrContextWindowExceeded = errors.New("context window exceeded")
+
+const DefaultModel = "gpt-6.1-sol"
 const defaultBaseURL = "https://coding.gaiaworks.net/openai/v1"
 
 var _ StreamingProvider = (*OpenAIProvider)(nil)
@@ -55,7 +58,7 @@ func newOpenAIProvider(model, key string, httpClient option.HTTPClient) *OpenAIP
 		model = strings.TrimSpace(os.Getenv("CODEX_MODEL"))
 	}
 	if model == "" {
-		model = "gpt-6.1-sol"
+		model = DefaultModel
 	}
 
 	clientOptions := []option.RequestOption{
@@ -88,7 +91,7 @@ func (p *OpenAIProvider) Generate(ctx context.Context, msgs []schema.Message, av
 // 自动退回一次非流式 Generate；一旦已经收到事件，就不再重试，直接返回错误。
 func (p *OpenAIProvider) GenerateStream(ctx context.Context, msgs []schema.Message, availableTools []schema.ToolDefinition, onDelta StreamHandler) (*schema.Message, error) {
 	msg, receivedEvents, err := p.generateStream(ctx, msgs, availableTools, onDelta)
-	if err == nil || receivedEvents || ctx.Err() != nil {
+	if err == nil || receivedEvents || errors.Is(err, ErrContextWindowExceeded) || ctx.Err() != nil {
 		return msg, err
 	}
 	log.Printf("[Provider] ⚠️ 流式请求未收到任何事件 (%v)，退回非流式请求\n", err)
@@ -120,15 +123,14 @@ func (p *OpenAIProvider) generateStream(ctx context.Context, msgs []schema.Messa
 			return messageFromResponse(&completed.Response), true, nil
 		case "response.failed":
 			failed := event.AsResponseFailed()
-			return nil, true, fmt.Errorf("OpenAI Responses API 流式响应失败: %s (code=%s)",
-				failed.Response.Error.Message, failed.Response.Error.Code)
+			return nil, true, streamError(string(failed.Response.Error.Code), failed.Response.Error.Message)
 		case "response.incomplete":
 			incomplete := event.AsResponseIncomplete()
 			return nil, true, fmt.Errorf("OpenAI Responses API 流式响应未完成: %s",
 				incomplete.Response.IncompleteDetails.Reason)
 		case "error":
 			errEvent := event.AsError()
-			return nil, true, fmt.Errorf("OpenAI Responses API 流式错误: %s (code=%s)", errEvent.Message, errEvent.Code)
+			return nil, true, streamError(errEvent.Code, errEvent.Message)
 		}
 	}
 	if err := stream.Err(); err != nil {
@@ -150,9 +152,19 @@ func (p *OpenAIProvider) buildParams(msgs []schema.Message, availableTools []sch
 	return params
 }
 
+func streamError(code, detail string) error {
+	if code == "context_length_exceeded" {
+		return fmt.Errorf("%w: %s", ErrContextWindowExceeded, detail)
+	}
+	return fmt.Errorf("OpenAI Responses API 流式错误: %s (code=%s)", detail, code)
+}
+
 func wrapAPIError(err error) error {
 	var apiErr *openai.Error
 	if errors.As(err, &apiErr) {
+		if apiErr.Code == "context_length_exceeded" {
+			return fmt.Errorf("%w: %w", ErrContextWindowExceeded, err)
+		}
 		detail := strings.TrimSpace(apiErr.Message)
 		if detail == "" {
 			detail = strings.TrimSpace(apiErr.RawJSON())
@@ -173,6 +185,7 @@ func messageFromResponse(resp *responses.Response) *schema.Message {
 	if resp.Usage.InputTokens > 0 || resp.Usage.OutputTokens > 0 {
 		resultMsg.Usage = &schema.Usage{
 			PromptTokens:     int(resp.Usage.InputTokens),
+			CachedTokens:     int(resp.Usage.InputTokensDetails.CachedTokens),
 			CompletionTokens: int(resp.Usage.OutputTokens),
 		}
 	}

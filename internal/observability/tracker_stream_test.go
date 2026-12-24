@@ -55,3 +55,12 @@ func TestCostTrackerGenerateStreamFallsBackForPlainProvider(t *testing.T) {
 		t.Fatalf("usage 未记账: %d", sess.TotalPromptTokens)
 	}
 }
+
+func TestPricingModelCoversConfiguredModels(t *testing.T) {
+	for _, model := range []string{"gpt-6.1-sol", "gpt-6.2-sol", "gpt-6.2-astra", "gpt-6.1-terra", "gpt-6-luna"} {
+		price, ok := PricingModel[model]
+		if !ok || price.InputPrice <= 0 || price.OutputPrice <= 0 {
+			t.Fatalf("模型 %q 缺少有效价格配置: %+v", model, price)
+		}
+	}
+}

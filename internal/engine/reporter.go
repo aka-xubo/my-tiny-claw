@@ -1,7 +1,10 @@
 // internal/engine/reporter.go
 package engine
 
-import "context"
+import (
+	"context"
+	"fmt"
+)
 
 // Reporter 定义了 Agent 引擎向外界输出信息的规范。
 // engin 可以无缝切换终端 (CLI)、飞书、钉钉甚至 WebUI 等不同的展现层。
@@ -31,4 +34,23 @@ type StreamReporter interface {
 	// OnStreamDone 在一次流式生成结束时调用（无论是否产生过增量）。
 	// err 非空表示流中途失败，已展示的内容不完整。
 	OnStreamDone(ctx context.Context, err error)
+}
+
+type CompactionReporter interface {
+	OnCompaction(ctx context.Context, before, after int, err error)
+}
+
+type NamedCompactionReporter interface {
+	OnCompactionFrom(ctx context.Context, source string, before, after int, err error)
+}
+
+func CompactionStatus(before, after int, err error) string {
+	return CompactionStatusFor("Agent", before, after, err)
+}
+
+func CompactionStatusFor(source string, before, after int, err error) string {
+	if err != nil {
+		return fmt.Sprintf("%s 上下文压缩失败：%v", source, err)
+	}
+	return fmt.Sprintf("%s 上下文已压缩：%d → %d tokens", source, before, after)
 }

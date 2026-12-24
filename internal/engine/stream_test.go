@@ -93,7 +93,7 @@ func testRegistry(t *testing.T) tools.Registry {
 }
 
 func lastAssistant(sess *cctx.Session) schema.Message {
-	msgs := sess.GetWorkingMemory(0)
+	msgs := sess.Snapshot()
 	for i := len(msgs) - 1; i >= 0; i-- {
 		if msgs[i].Role == schema.RoleAssistant {
 			return msgs[i]
@@ -104,7 +104,10 @@ func lastAssistant(sess *cctx.Session) schema.Message {
 
 func TestRunStreamsThinkingAndActionWithoutDuplicateOnMessage(t *testing.T) {
 	p := &fakeStreamProvider{thinking: []string{"想", "一想"}, action: []string{"答", "案"}}
-	eng := NewAgentEngine(p, testRegistry(t), false, true)
+	eng, buildErr := NewAgentEngine(p, testRegistry(t), false, true, 16_000)
+	if buildErr != nil {
+		t.Fatal(buildErr)
+	}
 	eng.Stream = true
 	rep := &recordingStreamReporter{}
 	sess := cctx.NewSession("s", t.TempDir())
@@ -137,7 +140,10 @@ func TestRunUsesGenerateWhenStreamDisabledOrReporterNotStreaming(t *testing.T) {
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			p := &fakeStreamProvider{action: []string{"答", "案"}}
-			eng := NewAgentEngine(p, testRegistry(t), false, false)
+			eng, buildErr := NewAgentEngine(p, testRegistry(t), false, false, 16_000)
+			if buildErr != nil {
+				t.Fatal(buildErr)
+			}
 			eng.Stream = tc.stream
 			sess := cctx.NewSession("s", t.TempDir())
 			sess.Append(schema.Message{Role: schema.RoleUser, Content: "hi"})
@@ -163,7 +169,10 @@ func TestRunUsesGenerateWhenStreamDisabledOrReporterNotStreaming(t *testing.T) {
 
 func TestRunStreamErrorDoesNotPersistPartialReply(t *testing.T) {
 	p := &fakeStreamProvider{action: []string{"半截"}, actionErr: errors.New("断开")}
-	eng := NewAgentEngine(p, testRegistry(t), false, false)
+	eng, buildErr := NewAgentEngine(p, testRegistry(t), false, false, 16_000)
+	if buildErr != nil {
+		t.Fatal(buildErr)
+	}
 	eng.Stream = true
 	rep := &recordingStreamReporter{}
 	sess := cctx.NewSession("s", t.TempDir())
@@ -202,5 +211,20 @@ func TestTerminalReporterStreamFormatting(t *testing.T) {
 		"\n🤖 Agent 回复:\n半\n[⚠️ 输出中断] 断开\n"
 	if buf.String() != want {
 		t.Fatalf("输出 =\n%q\nwant\n%q", buf.String(), want)
+	}
+}
+
+func TestRunSubReturnsTextPrivatelyWithStreamEnabled(t *testing.T) {
+	p := &fakeStreamProvider{action: []string{"子任务", "结论"}}
+	reg := testRegistry(t)
+	e, err := NewAgentEngine(p, reg, false, false, 16000)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.Stream = true
+	reporter := &recordingStreamReporter{}
+	text, err := e.RunSub(context.Background(), "查看结果", reg, reporter)
+	if err != nil || text != "子任务结论" || len(reporter.events) != 0 || p.streamCalls != 0 {
+		t.Fatalf("text=%q events=%v streamCalls=%d err=%v", text, reporter.events, p.streamCalls, err)
 	}
 }

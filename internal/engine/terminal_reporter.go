@@ -137,3 +137,14 @@ func (l *lineAwareLogWriter) Write(p []byte) (int, error) {
 
 var _ Reporter = (*TerminalReporter)(nil)
 var _ StreamReporter = (*TerminalReporter)(nil)
+
+func (r *TerminalReporter) OnCompaction(ctx context.Context, before, after int, err error) {
+	r.OnCompactionFrom(ctx, "Agent", before, after, err)
+}
+
+func (r *TerminalReporter) OnCompactionFrom(ctx context.Context, source string, before, after int, err error) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.endLineLocked()
+	fmt.Fprintln(r.writer(), CompactionStatusFor(source, before, after, err))
+}
